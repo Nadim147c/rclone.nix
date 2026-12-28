@@ -30,13 +30,13 @@
       });
 
       checks = perSystem (pkgs: {
-        rclone-config-proxy = pkgs.testers.runNixOSTest {
-          name = "rclone-config-proxy-test";
+        rclone-nix = pkgs.testers.runNixOSTest {
+          name = "rclone-nix-test";
 
           nodes.machine = { ... }: {
             imports = [ self.nixosModules.default ];
 
-            services.rclone-config-proxy = {
+            services.rclone-nix = {
               enable = true;
               mutableConfigPath = "/var/lib/rclone-config-proxy/rclone-mutable.conf";
               mounts.testremote = {
@@ -110,13 +110,13 @@
           '';
         };
 
-        rclone-config-proxy-secrets = pkgs.testers.runNixOSTest {
-          name = "rclone-config-proxy-secrets-test";
+        rclone-nix-secrets = pkgs.testers.runNixOSTest {
+          name = "rclone-nix-secrets-test";
 
           nodes.machine = { ... }: {
             imports = [ self.nixosModules.default ];
 
-            services.rclone-config-proxy = {
+            services.rclone-nix = {
               enable = true;
               mounts.testremote = {
                 remote = "testremote:";

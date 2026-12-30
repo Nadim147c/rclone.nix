@@ -8,7 +8,9 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -71,6 +73,7 @@ func main() {
 		sockPath    string
 		mutablePath string
 		runtimeDir  string
+		serverUser  string
 	)
 
 	rootCmd := &cobra.Command{
@@ -83,6 +86,7 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&sockPath, "sock", envOr("RCLONE_PROXY_SOCK", defaultSockPath()), "Path to proxy Unix socket")
 	rootCmd.PersistentFlags().StringVar(&mutablePath, "mutable", envOr("RCLONE_PROXY_MUTABLE", defaultMutablePath()), "Path to mutable rclone config")
 	rootCmd.PersistentFlags().StringVar(&runtimeDir, "runtime-dir", envOr("RCLONE_PROXY_RUNTIME_DIR", defaultRuntimeDir()), "Runtime directory for materialized configs")
+	rootCmd.PersistentFlags().StringVar(&serverUser, "server-user", envOr("RCLONE_PROXY_SERVER_USER", "rclone"), "Daemon account that a root client also trusts")
 
 	serveCmd := &cobra.Command{
 		Use:   "serve",
@@ -115,7 +119,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			resp, err := callDaemon(sockPath, rpcRequest{
+			resp, err := callDaemon(sockPath, serverUser, rpcRequest{
 				Op:      "create",
 				Name:    args[0],
 				Overlay: resolvedOverlay,
@@ -133,7 +137,7 @@ func main() {
 		Short: "Strip overlaid/secret keys from the mutable config file",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, err := callDaemon(sockPath, rpcRequest{Op: "sync"}); err != nil {
+			if _, err := callDaemon(sockPath, serverUser, rpcRequest{Op: "sync"}); err != nil {
 				return fmt.Errorf("sync: %w", err)
 			}
 			return nil
@@ -145,7 +149,7 @@ func main() {
 		Short: "Remove a materialized config and its tracked overlay",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, err := callDaemon(sockPath, rpcRequest{Op: "remove", Name: args[0]}); err != nil {
+			if _, err := callDaemon(sockPath, serverUser, rpcRequest{Op: "remove", Name: args[0]}); err != nil {
 				return fmt.Errorf("remove: %w", err)
 			}
 			return nil
@@ -202,6 +206,18 @@ func (s *proxyServer) run(sockPath string) error {
 func (s *proxyServer) handleConn(conn net.Conn) {
 	defer conn.Close()
 
+	// Defense in depth on top of the 0600 socket mode, which is only applied
+	// after Listen has already created the socket.
+	uid, err := peerUID(conn)
+	if err != nil {
+		writeResp(conn, rpcResponse{Error: "verify peer credentials: " + err.Error()})
+		return
+	}
+	if !allowedUID(uid, os.Geteuid()) {
+		writeResp(conn, rpcResponse{Error: "permission denied"})
+		return
+	}
+
 	var req rpcRequest
 	if err := json.NewDecoder(conn).Decode(&req); err != nil {
 		writeResp(conn, rpcResponse{Error: err.Error()})
@@ -228,6 +244,10 @@ func (s *proxyServer) handleConn(conn net.Conn) {
 		writeResp(conn, rpcResponse{OK: true})
 
 	case "remove":
+		if err := validateConfigName(req.Name); err != nil {
+			writeResp(conn, rpcResponse{Error: err.Error()})
+			return
+		}
 		delete(s.overlays, req.Name)
 		_ = os.Remove(s.materializedPath(req.Name))
 		writeResp(conn, rpcResponse{OK: true})
@@ -238,8 +258,8 @@ func (s *proxyServer) handleConn(conn net.Conn) {
 }
 
 func (s *proxyServer) createConfig(name string, immutable Overlay) (string, error) {
-	if name == "" || strings.ContainsAny(name, `/\`) {
-		return "", errors.New("invalid config name")
+	if err := validateConfigName(name); err != nil {
+		return "", err
 	}
 
 	cfg, err := loadMutableConfig(s.mutablePath)
@@ -314,19 +334,29 @@ func writeAtomic(target string, data []byte, perm os.FileMode) error {
 	return os.Rename(tmp, target)
 }
 
-func callDaemon(sockPath string, req rpcRequest) (rpcResponse, error) {
+func callDaemon(sockPath, serverUser string, req rpcRequest) (rpcResponse, error) {
 	conn, err := net.Dial("unix", sockPath)
 	if err != nil {
 		return rpcResponse{}, err
 	}
 	defer conn.Close()
 
-	if err := json.NewEncoder(conn).Encode(req); err != nil {
-		return rpcResponse{}, err
+	// The request can carry secrets, so check who is listening before sending.
+	uid, err := peerUID(conn)
+	if err != nil {
+		return rpcResponse{}, fmt.Errorf("verify daemon credentials: %w", err)
 	}
+	self := os.Geteuid()
+	if !allowedUID(uid, self) && !(self == 0 && uid == lookupUID(serverUser)) {
+		return rpcResponse{}, fmt.Errorf("untrusted daemon on %s (uid %d)", sockPath, uid)
+	}
+
+	// The daemon may reply and close before reading the request, so try to
+	// read a response even if the write failed.
+	writeErr := json.NewEncoder(conn).Encode(req)
 	var resp rpcResponse
 	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
-		return rpcResponse{}, err
+		return rpcResponse{}, errors.Join(writeErr, err)
 	}
 	if !resp.OK {
 		return resp, errors.New(resp.Error)
@@ -336,6 +366,56 @@ func callDaemon(sockPath string, req rpcRequest) (rpcResponse, error) {
 
 func writeResp(conn net.Conn, resp rpcResponse) {
 	_ = json.NewEncoder(conn).Encode(resp)
+}
+
+func validateConfigName(name string) error {
+	if name == "" || strings.ContainsAny(name, `/\`) {
+		return errors.New("invalid config name")
+	}
+	return nil
+}
+
+// allowedUID reports whether a peer is root or the same user as this process.
+func allowedUID(peer, self int) bool {
+	return peer == 0 || peer == self
+}
+
+// lookupUID returns the UID of the named user, or -1 if it cannot be resolved.
+func lookupUID(name string) int {
+	u, err := user.Lookup(name)
+	if err != nil {
+		return -1
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return -1
+	}
+	return uid
+}
+
+func peerUID(conn net.Conn) (int, error) {
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return -1, errors.New("connection is not a Unix socket")
+	}
+	rawConn, err := unixConn.SyscallConn()
+	if err != nil {
+		return -1, err
+	}
+
+	var (
+		ucred  *syscall.Ucred
+		getErr error
+	)
+	if err := rawConn.Control(func(fd uintptr) {
+		ucred, getErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); err != nil {
+		return -1, err
+	}
+	if getErr != nil {
+		return -1, getErr
+	}
+	return int(ucred.Uid), nil
 }
 
 func envOr(key, fallback string) string {

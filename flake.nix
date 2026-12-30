@@ -57,6 +57,34 @@
             machine.wait_for_unit("rclone-config-proxy.service")
             machine.wait_for_file("/run/rclone-config-proxy/proxy.sock")
 
+            # The config helper must not silently grant the rclone service
+            # account's credentials to an unprivileged caller.
+            machine.fail("su -s /bin/sh nobody -c 'rclone-testremote-config --help'")
+            machine.succeed("rclone-testremote-config --help")
+
+            # The daemon must reject other users even if file permissions don't.
+            # socat talks to the socket directly, bypassing the client's check.
+            sock = "/run/rclone-config-proxy/proxy.sock"
+            machine.succeed(f"chmod o+x /run/rclone-config-proxy && chmod 666 {sock}")
+            reply = machine.succeed(
+                f"su -s /bin/sh nobody -c '${pkgs.socat}/bin/socat - UNIX-CONNECT:{sock} </dev/null'"
+            )
+            assert "permission denied" in reply, reply
+            machine.succeed(f"chmod o-x /run/rclone-config-proxy && chmod 600 {sock}")
+
+            # The client must refuse to talk to another user's daemon.
+            machine.succeed(
+                "systemd-run --unit=fake-proxy --uid=nobody "
+                "${pkgs.socat}/bin/socat UNIX-LISTEN:/tmp/fake.sock,fork,mode=0666 /dev/null"
+            )
+            machine.wait_for_file("/tmp/fake.sock")
+            for user in ["root", "rclone"]:
+                out = machine.fail(
+                    f"su -s /bin/sh {user} -c 'rclone-config-proxy --sock /tmp/fake.sock sync' 2>&1"
+                )
+                assert "untrusted daemon" in out, out
+            machine.succeed("systemctl stop fake-proxy.service")
+
             machine.succeed("""
               install -d -o rclone -g rclone /tmp/rclone-backing
               cat <<'EOF' > /var/lib/rclone-config-proxy/rclone-mutable.conf
